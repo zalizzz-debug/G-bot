@@ -1,0 +1,39 @@
+name: XAUUSD Intraday Alert Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Send a Telegram + Gist + TwelveData connection test"
+        required: false
+        default: "false"
+        type: boolean
+      force_scan:
+        description: "Force a scan right now (ignores IST clock)"
+        required: false
+        default: "false"
+        type: boolean
+
+concurrency:
+  group: xauusd-bot-run
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run XAUUSD Alert Bot
+        env:
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          ACCOUNT_USD: ${{ secrets.ACCOUNT_USD }}
+          CONTRACT_OZ_PER_LOT: ${{ secrets.CONTRACT_OZ_PER_LOT }}
+          TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
+          FORCE_SCAN: ${{ github.event.inputs.force_scan || 'false' }}
+        run: python3 bot.py
