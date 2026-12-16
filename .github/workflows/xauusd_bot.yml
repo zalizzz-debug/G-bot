@@ -6,12 +6,12 @@ on:
       test_mode:
         description: "Send a Telegram + Gist + TwelveData connection test"
         required: false
-        default: "false"
+        default: false
         type: boolean
       force_scan:
         description: "Force a scan right now (ignores IST clock)"
         required: false
-        default: "false"
+        default: false
         type: boolean
 
 concurrency:
@@ -32,8 +32,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
-          ACCOUNT_USD: ${{ secrets.ACCOUNT_USD }}
-          CONTRACT_OZ_PER_LOT: ${{ secrets.CONTRACT_OZ_PER_LOT }}
+          ACCOUNT_USD: ${{ secrets.ACCOUNT_USD || '50.0' }}
+          CONTRACT_OZ_PER_LOT: ${{ secrets.CONTRACT_OZ_PER_LOT || '1.0' }}
           TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
           FORCE_SCAN: ${{ github.event.inputs.force_scan || 'false' }}
         run: python3 bot.py
