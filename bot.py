@@ -165,7 +165,7 @@ def fair_value(bars):
     return sum(typ) / len(day), "TWAP"
 
 
-# ==================== H4 S&R FILTER ====================
+# ==================== H4 S&R CONTEXT (WARNING-ONLY) ====================
 def cluster(levels, tol):
     if not levels:
         return []
@@ -179,7 +179,10 @@ def cluster(levels, tol):
     return [sum(g) / len(g) for g in groups]
 
 
-def h4_check(side, entry, sl, tp_dist, h4):
+def h4_context(side, entry, sl, tp_dist, h4):
+    if len(h4) < 25:
+        return [], None, None, False
+
     rec = h4[-50:]
     h4_atr = atr(rec, 14)
     pad = 0.30 * h4_atr
@@ -193,26 +196,29 @@ def h4_check(side, entry, sl, tp_dist, h4):
             sup.append(l)
 
     rz, sz = cluster(res, 0.25 * h4_atr), cluster(sup, 0.25 * h4_atr)
-    # Only treat levels strictly AHEAD of entry as obstacles
+    # Only measure levels strictly ahead of entry (above for resistance, below for support)
     near_r = min([r for r in rz if r > entry], default=None)
     near_s = max([s for s in sz if s < entry], default=None)
     min_clr = max(4.0, 0.55 * tp_dist)
 
+    warnings = []
     last_h4 = rec[-1]
     last_rng = last_h4["high"] - last_h4["low"]
 
     if side == "BUY":
         if near_r and (near_r - entry) < min_clr:
-            return False, f"H4 resistance at {near_r:.2f} too close ({near_r - entry:.2f} < {min_clr:.2f})", near_s, near_r, False
+            warnings.append(f"H4 Resistance {near_r:.2f} is only ${near_r - entry:.2f} away")
         if last_rng > 0 and (last_h4["high"] - max(last_h4["open"], last_h4["close"])) >= 0.50 * last_rng and last_h4["close"] < last_h4["open"]:
-            return False, "Active H4 upper-wick rejection", near_s, near_r, False
-        return True, "Clear path below H4 resistance", near_s, near_r, bool(near_s and (entry - near_s) <= (entry - sl) + pad)
+            warnings.append("Last H4 closed with upper-wick rejection")
+        prot = bool(near_s and (entry - near_s) <= (entry - sl) + pad)
+    else:
+        if near_s and (entry - near_s) < min_clr:
+            warnings.append(f"H4 Support {near_s:.2f} is only ${entry - near_s:.2f} away")
+        if last_rng > 0 and (min(last_h4["open"], last_h4["close"]) - last_h4["low"]) >= 0.50 * last_rng and last_h4["close"] > last_h4["open"]:
+            warnings.append("Last H4 closed with lower-wick rejection")
+        prot = bool(near_r and (near_r - entry) <= (sl - entry) + pad)
 
-    if near_s and (entry - near_s) < min_clr:
-        return False, f"H4 support at {near_s:.2f} too close ({entry - near_s:.2f} < {min_clr:.2f})", near_s, near_r, False
-    if last_rng > 0 and (min(last_h4["open"], last_h4["close"]) - last_h4["low"]) >= 0.50 * last_rng and last_h4["close"] > last_h4["open"]:
-        return False, "Active H4 lower-wick rejection", near_s, near_r, False
-    return True, "Clear path above H4 support", near_s, near_r, bool(near_r and (near_r - entry) <= (sl - entry) + pad)
+    return warnings, near_s, near_r, prot
 
 
 # ==================== TRADE MONITOR (5 MIN) ====================
@@ -266,7 +272,7 @@ def monitor_trade(state, now_utc, now_ist):
     return changed
 
 
-# ==================== ENTRY SCANNER (H4 -> H1 -> M15) ====================
+# ==================== ENTRY SCANNER (H1 -> M15 + H4 CONTEXT) ====================
 def scan_setup(state, now_utc, now_ist):
     # Fetch M15 first to deduplicate before spending H1/H4 API credits
     m15 = fetch_candles("15min", 100, now_utc)
@@ -287,9 +293,8 @@ def scan_setup(state, now_utc, now_ist):
     state["_dirty"] = True
 
     h1 = fetch_candles("1h", 80, now_utc)
-    h4 = fetch_candles("4h", 60, now_utc)
-    if len(h4) < 25 or len(h1) < 55:
-        print(f"[{bar_id}] Skip: insufficient HTF bars (h4={len(h4)}, h1={len(h1)})")
+    if len(h1) < 55:
+        print(f"[{bar_id}] Skip: insufficient H1 bars ({len(h1)})")
         return False
 
     # 1. H1 Trend
@@ -358,18 +363,19 @@ def scan_setup(state, now_utc, now_ist):
     sign = 1 if side == "BUY" else -1
     sl, tp, be = round(entry - sign * sl_dist, 2), round(entry + sign * tp_dist, 2), round(entry + sign * be_dist, 2)
 
-    # 5. H4 S&R Filter
-    ok, note, sup, res, prot = h4_check(side, entry, sl, tp_dist, h4)
-    if not ok:
-        print(f"[{bar_id}] Skip Step 5 ({side} H4): {note} (sup={sup}, res={res})")
-        return False
-
-    # 6. Lot Size
+    # 5. Lot Size
     raw_lots = (CFG["account_usd"] * CFG["risk_pct"] / 100.0) / (sl_dist * CFG["contract_oz"])
     lots = math.floor(raw_lots * 100.0) / 100.0
     if lots < CFG["min_lot"]:
-        print(f"[{bar_id}] Skip Step 6 ({side} Lot): raw_lots={raw_lots:.4f} < {CFG['min_lot']} (sl={sl_dist:.2f}, oz={CFG['contract_oz']})")
+        print(f"[{bar_id}] Skip Step 5 ({side} Lot): raw_lots={raw_lots:.4f} < {CFG['min_lot']} (sl={sl_dist:.2f}, oz={CFG['contract_oz']})")
         return False
+
+    # 6. H4 S&R Context (fetched only on valid setups; warning-only, never blocks)
+    h4 = fetch_candles("4h", 60, now_utc)
+    h4_warns, sup, res, prot = h4_context(side, entry, sl, tp_dist, h4)
+    sup_txt = f"{sup:.2f} (-${entry - sup:.2f})" if sup else "N/A"
+    res_txt = f"{res:.2f} (+${res - entry:.2f})" if res else "N/A"
+    h4_status = f"⚠️ WARNING: {'; '.join(h4_warns)}" if h4_warns else "Clear path"
 
     risk_usc = round(lots * sl_dist * CFG["contract_oz"] * 100.0, 2)
     rew_usc = round(lots * tp_dist * CFG["contract_oz"] * 100.0, 2)
@@ -388,10 +394,11 @@ def scan_setup(state, now_utc, now_ist):
         f"<b>Entry:</b> {entry:.2f} | <b>SL:</b> {sl:.2f} (${sl_dist:.2f})\n"
         f"<b>TP:</b> {tp:.2f} (${tp_dist:.2f}) | <b>BE Alert:</b> {be:.2f}\n\n"
         f"<b>Cent Lots:</b> <b>{lots:.2f}</b> (-{risk_usc:.0f} / +{rew_usc:.0f} USC | 1:{RR:.1f})\n"
-        f"<b>H4:</b> {note} (Sup: {f'{sup:.2f}' if sup else 'N/A'} | Res: {f'{res:.2f}' if res else 'N/A'})\n"
+        f"<b>H4 Status:</b> {h4_status}\n"
+        f"<b>H4 Levels:</b> Sup {sup_txt} | Res {res_txt}\n"
         f"SL Backing: {'H4 zone' if prot else 'M15 swing'}"
     )
-    print(f"[{bar_id}] SIGNAL SENT: {side} @ {entry:.2f}, SL {sl:.2f} (${sl_dist:.2f}), Lots {lots:.2f}")
+    print(f"[{bar_id}] SIGNAL SENT: {side} @ {entry:.2f}, SL {sl:.2f} (${sl_dist:.2f}), Lots {lots:.2f} | H4: {h4_status}")
     return True
 
 
