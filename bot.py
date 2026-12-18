@@ -18,11 +18,12 @@ CFG = {
     "reward_pct": float(os.getenv("REWARD_PCT") or "5.0"),           # 5% single-trade TP
     "contract_oz": float(os.getenv("CONTRACT_OZ_PER_LOT") or "1.0"), # 1.00 Cent lot = 1 oz
     "min_lot": 0.01,
-    "min_sl": 3.50,        # Min SL distance ($)
-    "max_sl": 8.00,        # Max SL distance ($)
+    "min_sl": 4.00,        # Min SL distance ($)
+    "max_sl": 18.00,       # Base max SL ($), scales adaptively with ATR up to hard_max_sl
+    "hard_max_sl": 28.00,  # Hard intraday SL ceiling ($)
     "min_m15_atr": 1.20,   # Skip dead sessions
-    "max_spike": 2.20,     # Max candle range / ATR
-    "start_ist": 10 * 60,       # 10:00 AM IST
+    "max_spike": 2.40,     # Max candle range / ATR
+    "start_ist": 10 * 60,           # 10:00 AM IST
     "new_entry_end": 20 * 60 + 30,  # 8:30 PM IST
     "eod_remind": 20 * 60 + 45,     # 8:45 PM IST
     "stop_ist": 21 * 60 + 5,        # 9:05 PM IST
@@ -70,7 +71,8 @@ def gist_headers():
 def default_state(today_ist):
     return {
         "date_ist": today_ist, "daily_sl_hit": False, "wins_today": 0,
-        "be_scratches_today": 0, "eod_reminded": False, "last_signal_bar_utc": "", "active_trade": None,
+        "be_scratches_today": 0, "eod_reminded": False,
+        "last_signal_bar_utc": "", "last_scanned_bar_utc": "", "active_trade": None,
     }
 
 
@@ -80,6 +82,7 @@ def load_state(today_ist):
     try:
         state = json.loads(raw)
         if state.get("date_ist") == today_ist:
+            state.setdefault("last_scanned_bar_utc", "")
             return state, False
     except json.JSONDecodeError:
         pass
@@ -87,11 +90,12 @@ def load_state(today_ist):
 
 
 def save_state(state):
+    clean = {k: v for k, v in state.items() if not k.startswith("_")}
     http_json(
         f"https://api.github.com/gists/{GIST_ID}",
         method="PATCH",
         headers=gist_headers(),
-        payload={"files": {CFG["gist_file"]: {"content": json.dumps(state, indent=2)}}},
+        payload={"files": {CFG["gist_file"]: {"content": json.dumps(clean, indent=2)}}},
     )
 
 
@@ -165,8 +169,9 @@ def fair_value(bars):
 def cluster(levels, tol):
     if not levels:
         return []
-    groups = [[sorted(levels)[0]]]
-    for lvl in sorted(levels)[1:]:
+    ordered = sorted(levels)
+    groups = [[ordered[0]]]
+    for lvl in ordered[1:]:
         if abs(lvl - groups[-1][-1]) <= tol:
             groups[-1].append(lvl)
         else:
@@ -188,29 +193,25 @@ def h4_check(side, entry, sl, tp_dist, h4):
             sup.append(l)
 
     rz, sz = cluster(res, 0.25 * h4_atr), cluster(sup, 0.25 * h4_atr)
-    near_r = min([r for r in rz if r >= entry - pad], default=None)
-    near_s = max([s for s in sz if s <= entry + pad], default=None)
-    min_clr = max(4.0, 0.80 * tp_dist)
+    # Only treat levels strictly AHEAD of entry as obstacles
+    near_r = min([r for r in rz if r > entry], default=None)
+    near_s = max([s for s in sz if s < entry], default=None)
+    min_clr = max(4.0, 0.55 * tp_dist)
+
+    last_h4 = rec[-1]
+    last_rng = last_h4["high"] - last_h4["low"]
 
     if side == "BUY":
         if near_r and (near_r - entry) < min_clr:
-            return False, f"H4 resistance at {near_r:.2f} too close", near_s, near_r, False
-        for b in rec[-2:]:
-            rng = b["high"] - b["low"]
-            if rng > 0 and (b["high"] - max(b["open"], b["close"])) >= 0.45 * rng and (
-                (near_r and b["high"] >= near_r - pad) or b["close"] < b["open"]
-            ):
-                return False, "Active H4 upper-wick rejection", near_s, near_r, False
+            return False, f"H4 resistance at {near_r:.2f} too close ({near_r - entry:.2f} < {min_clr:.2f})", near_s, near_r, False
+        if last_rng > 0 and (last_h4["high"] - max(last_h4["open"], last_h4["close"])) >= 0.50 * last_rng and last_h4["close"] < last_h4["open"]:
+            return False, "Active H4 upper-wick rejection", near_s, near_r, False
         return True, "Clear path below H4 resistance", near_s, near_r, bool(near_s and (entry - near_s) <= (entry - sl) + pad)
 
     if near_s and (entry - near_s) < min_clr:
-        return False, f"H4 support at {near_s:.2f} too close", near_s, near_r, False
-    for b in rec[-2:]:
-        rng = b["high"] - b["low"]
-        if rng > 0 and (min(b["open"], b["close"]) - b["low"]) >= 0.45 * rng and (
-            (near_s and b["low"] <= near_s + pad) or b["close"] > b["open"]
-        ):
-            return False, "Active H4 lower-wick rejection", near_s, near_r, False
+        return False, f"H4 support at {near_s:.2f} too close ({entry - near_s:.2f} < {min_clr:.2f})", near_s, near_r, False
+    if last_rng > 0 and (min(last_h4["open"], last_h4["close"]) - last_h4["low"]) >= 0.50 * last_rng and last_h4["close"] > last_h4["open"]:
+        return False, "Active H4 lower-wick rejection", near_s, near_r, False
     return True, "Clear path above H4 support", near_s, near_r, bool(near_r and (near_r - entry) <= (sl - entry) + pad)
 
 
@@ -225,6 +226,7 @@ def monitor_trade(state, now_utc, now_ist):
     entry, sl, tp, be = t["entry"], t["sl"], t["tp"], t["be_trigger"]
     risk_usc = t.get("actual_risk_usc", CFG["account_usd"] * CFG["risk_pct"])
     rew_usc = t.get("actual_reward_usc", CFG["account_usd"] * CFG["reward_pct"])
+    print(f"Monitoring active {side} @ {entry:.2f} (SL {sl:.2f} | BE {be:.2f} | TP {tp:.2f} | bars={len(bars)})")
 
     for b in bars:
         if not t["be_alerted"]:
@@ -266,15 +268,28 @@ def monitor_trade(state, now_utc, now_ist):
 
 # ==================== ENTRY SCANNER (H4 -> H1 -> M15) ====================
 def scan_setup(state, now_utc, now_ist):
-    h4 = fetch_candles("4h", 60, now_utc)
-    h1 = fetch_candles("1h", 80, now_utc)
+    # Fetch M15 first to deduplicate before spending H1/H4 API credits
     m15 = fetch_candles("15min", 100, now_utc)
-    if len(h4) < 25 or len(h1) < 55 or len(m15) < 30:
+    if len(m15) < 30:
+        print(f"Skip: insufficient M15 bars ({len(m15)})")
         return False
 
     c, prev = m15[-1], m15[-2]
     bar_id = c["dt"].isoformat()
+    if not FORCE_SCAN and state.get("last_scanned_bar_utc") == bar_id:
+        print(f"[{bar_id}] Already scanned — skipping.")
+        return False
     if state.get("last_signal_bar_utc") == bar_id:
+        print(f"[{bar_id}] Signal already sent for this bar.")
+        return False
+
+    state["last_scanned_bar_utc"] = bar_id
+    state["_dirty"] = True
+
+    h1 = fetch_candles("1h", 80, now_utc)
+    h4 = fetch_candles("4h", 60, now_utc)
+    if len(h4) < 25 or len(h1) < 55:
+        print(f"[{bar_id}] Skip: insufficient HTF bars (h4={len(h4)}, h1={len(h1)})")
         return False
 
     # 1. H1 Trend
@@ -285,11 +300,13 @@ def scan_setup(state, now_utc, now_ist):
     elif h1_c[-1] < e50 and e20 < e50:
         side = "SELL"
     else:
+        print(f"[{bar_id}] Skip Step 1 (No H1 trend): close={h1_c[-1]:.2f} e20={e20:.2f} e50={e50:.2f}")
         return False
 
     # 2. M15 Volatility & Whipsaw
     m15_atr, rng = atr(m15, 14), c["high"] - c["low"]
     if m15_atr < CFG["min_m15_atr"] or rng <= 0 or rng > CFG["max_spike"] * m15_atr:
+        print(f"[{bar_id}] Skip Step 2 ({side} Vol/Spike): atr={m15_atr:.2f} rng={rng:.2f} max_rng={CFG['max_spike']*m15_atr:.2f}")
         return False
 
     # 3. M15 Pullback + Pattern + RSI
@@ -297,25 +314,44 @@ def scan_setup(state, now_utc, now_ist):
     m15_e20, (fv, fv_lbl), r = ema(m15_c, 20), fair_value(m15), rsi(m15_c, 14)
     body = abs(c["close"] - c["open"])
     up_w, dn_w = c["high"] - max(c["open"], c["close"]), min(c["open"], c["close"]) - c["low"]
+    gap_tol = 0.15 * m15_atr
 
     if side == "BUY":
-        pb = min(c["low"], prev["low"]) <= max(m15_e20, fv) + 0.35 * m15_atr and c["close"] > m15_e20
-        rej = c["close"] > c["open"] and dn_w >= 0.40 * rng and (c["high"] - c["close"]) <= 0.45 * rng
-        eng = c["close"] > c["open"] and prev["close"] < prev["open"] and c["close"] >= prev["open"] and c["open"] <= prev["close"] and body >= 0.45 * rng
-        rsi_ok = 40.0 <= r <= 62.0
+        pb = min(c["low"], prev["low"]) <= max(m15_e20, fv) + 0.45 * m15_atr and c["close"] > m15_e20
+        rej = c["close"] > c["open"] and dn_w >= 0.35 * rng and (c["high"] - c["close"]) <= 0.45 * rng
+        eng = (
+            c["close"] > c["open"] and prev["close"] < prev["open"]
+            and c["close"] >= prev["open"] and c["open"] <= prev["close"] + gap_tol
+            and body >= 0.40 * rng
+        )
+        rsi_ok = 38.0 <= r <= 68.0
     else:
-        pb = max(c["high"], prev["high"]) >= min(m15_e20, fv) - 0.35 * m15_atr and c["close"] < m15_e20
-        rej = c["close"] < c["open"] and up_w >= 0.40 * rng and (c["close"] - c["low"]) <= 0.45 * rng
-        eng = c["close"] < c["open"] and prev["close"] > prev["open"] and c["close"] <= prev["open"] and c["open"] >= prev["close"] and body >= 0.45 * rng
-        rsi_ok = 38.0 <= r <= 60.0
+        pb = max(c["high"], prev["high"]) >= min(m15_e20, fv) - 0.45 * m15_atr and c["close"] < m15_e20
+        rej = c["close"] < c["open"] and up_w >= 0.35 * rng and (c["close"] - c["low"]) <= 0.45 * rng
+        eng = (
+            c["close"] < c["open"] and prev["close"] > prev["open"]
+            and c["close"] <= prev["open"] and c["open"] >= prev["close"] - gap_tol
+            and body >= 0.40 * rng
+        )
+        rsi_ok = 32.0 <= r <= 62.0
 
     if not (pb and (rej or eng) and rsi_ok):
+        print(
+            f"[{bar_id}] Skip Step 3 ({side} M15): close={c['close']:.2f} e20={m15_e20:.2f} "
+            f"{fv_lbl}={fv:.2f} atr={m15_atr:.2f} | pb={pb} rej={rej} eng={eng} rsi={r:.1f}({rsi_ok})"
+        )
         return False
 
-    # 4. SL, TP & BE
+    # 4. SL, TP & BE (ATR-adaptive SL cap + 4-bar swing)
     entry = c["close"]
-    sl_dist = (entry - (min(b["low"] for b in m15[-6:]) - 0.50 * m15_atr)) if side == "BUY" else ((max(b["high"] for b in m15[-6:]) + 0.50 * m15_atr) - entry)
-    if sl_dist > CFG["max_sl"]:
+    sl_dist = (
+        entry - (min(b["low"] for b in m15[-4:]) - 0.35 * m15_atr)
+        if side == "BUY"
+        else (max(b["high"] for b in m15[-4:]) + 0.35 * m15_atr) - entry
+    )
+    eff_max_sl = min(CFG["hard_max_sl"], max(CFG["max_sl"], round(2.5 * m15_atr, 2)))
+    if sl_dist > eff_max_sl:
+        print(f"[{bar_id}] Skip Step 4 ({side} SL wide): sl_dist={sl_dist:.2f} > cap={eff_max_sl:.2f} (atr={m15_atr:.2f})")
         return False
     sl_dist = max(sl_dist, CFG["min_sl"])
     tp_dist, be_dist = round(sl_dist * RR, 2), round(sl_dist * BE_RR, 2)
@@ -325,13 +361,14 @@ def scan_setup(state, now_utc, now_ist):
     # 5. H4 S&R Filter
     ok, note, sup, res, prot = h4_check(side, entry, sl, tp_dist, h4)
     if not ok:
-        print(f"Blocked by H4: {note}")
+        print(f"[{bar_id}] Skip Step 5 ({side} H4): {note} (sup={sup}, res={res})")
         return False
 
     # 6. Lot Size
     raw_lots = (CFG["account_usd"] * CFG["risk_pct"] / 100.0) / (sl_dist * CFG["contract_oz"])
     lots = math.floor(raw_lots * 100.0) / 100.0
     if lots < CFG["min_lot"]:
+        print(f"[{bar_id}] Skip Step 6 ({side} Lot): raw_lots={raw_lots:.4f} < {CFG['min_lot']} (sl={sl_dist:.2f}, oz={CFG['contract_oz']})")
         return False
 
     risk_usc = round(lots * sl_dist * CFG["contract_oz"] * 100.0, 2)
@@ -354,7 +391,7 @@ def scan_setup(state, now_utc, now_ist):
         f"<b>H4:</b> {note} (Sup: {f'{sup:.2f}' if sup else 'N/A'} | Res: {f'{res:.2f}' if res else 'N/A'})\n"
         f"SL Backing: {'H4 zone' if prot else 'M15 swing'}"
     )
-    print(f"Signal sent: {side} @ {entry:.2f}, Lots {lots:.2f}")
+    print(f"[{bar_id}] SIGNAL SENT: {side} @ {entry:.2f}, SL {sl:.2f} (${sl_dist:.2f}), Lots {lots:.2f}")
     return True
 
 
@@ -372,14 +409,16 @@ def main():
             f"Spot XAU/USD: <b>{px:.2f}</b> | Daily SL Hit: {state['daily_sl_hit']}\n"
             f"Account: ${CFG['account_usd']:.0f} | Risk {CFG['risk_pct']}% | TP {CFG['reward_pct']}%"
         )
+        print(f"TEST_MODE ping sent @ {px:.2f}")
         return
 
     mins = now_ist.hour * 60 + now_ist.minute
     if not FORCE_SCAN and (now_ist.weekday() >= 5 or not (CFG["start_ist"] <= mins <= CFG["stop_ist"])):
-        print("Outside trading window.")
+        print(f"Outside trading window ({now_ist.strftime('%a %I:%M %p IST')}).")
         return
 
     state, changed = load_state(today_ist)
+    print(f"Run {now_ist.strftime('%Y-%m-%d %I:%M:%S %p IST')} | active={bool(state.get('active_trade'))} daily_sl={state.get('daily_sl_hit')}")
 
     if state.get("active_trade"):
         if monitor_trade(state, now_utc, now_ist) or changed:
@@ -387,13 +426,13 @@ def main():
         return
 
     if state.get("daily_sl_hit") or (mins >= CFG["new_entry_end"] and not FORCE_SCAN):
+        print(f"No scan: daily_sl_hit={state.get('daily_sl_hit')} mins={mins}")
         if changed:
             save_state(state)
         return
 
-    if (now_ist.minute % 15 <= 6) or FORCE_SCAN:
-        if scan_setup(state, now_utc, now_ist):
-            changed = True
+    if scan_setup(state, now_utc, now_ist) or state.pop("_dirty", False):
+        changed = True
 
     if changed:
         save_state(state)
